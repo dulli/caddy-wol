@@ -1,10 +1,9 @@
 package wakeonlan
 
 import (
-	"fmt"
 	"net"
 	"net/http"
-	"time"
+	"sync"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
@@ -26,11 +25,10 @@ type Middleware struct {
 	// Defaults to "255.255.255.255:9".
 	BroadcastAddress string `json:"broadcast_address,omitempty"`
 
-	key             string
 	logger          *zap.Logger
-	pool            *caddy.UsagePool
 	magicPacket     []byte
 	broadcastSocket net.Conn
+	sendMutex       sync.Mutex
 }
 
 // CaddyModule returns the Caddy module information.
@@ -41,21 +39,20 @@ func (Middleware) CaddyModule() caddy.ModuleInfo {
 	}
 }
 
-// Prepare the magic packet and the socket used to send it
-// Provision implements caddy.Provisioner.
+// Provision prepares the magic packet and the socket used to send it.
 func (m *Middleware) Provision(ctx caddy.Context) error {
-	m.key = fmt.Sprintf("wol-%s", m.MAC)
 	m.logger = ctx.Logger(m)
-	m.pool = caddy.NewUsagePool()
+
+	if m.BroadcastAddress == "" {
+		m.BroadcastAddress = "255.255.255.255:9"
+	}
 
 	mac, err := net.ParseMAC(m.MAC)
 	if err != nil {
 		return err
 	}
 	m.magicPacket = BuildMagicPacket(mac)
-	if err != nil {
-		return err
-	}
+
 	m.broadcastSocket, err = net.Dial("udp", m.BroadcastAddress)
 	if err != nil {
 		return err
@@ -64,32 +61,25 @@ func (m *Middleware) Provision(ctx caddy.Context) error {
 }
 
 // ServeHTTP dispatches the prepared magic packet and transparently
-// continues with the next http handler.
-func (m Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
-	_, throttled := m.pool.LoadOrStore(m.key, true)
-	if throttled {
-		_, err := m.pool.Delete(m.key)
-		if err != nil {
-			return err
-		}
-	} else {
-		clientIP := caddyhttp.GetVar(r.Context(), caddyhttp.ClientIPVarKey).(string)
-		m.logger.Info("dispatched magic packet",
-			zap.String("client_ip", clientIP),
-			zap.String("remote_ip", r.RemoteAddr),
-			zap.String("host", r.Host),
-			zap.String("uri", r.RequestURI),
-			zap.String("broadcast", m.BroadcastAddress),
-			zap.String("mac", m.MAC),
-		)
-		_, err := m.broadcastSocket.Write(m.magicPacket)
-		if err != nil {
-			return err
-		}
-		time.AfterFunc(10*time.Minute, func() {
-			_, _ = m.pool.Delete(m.key)
-		})
+// continues with the next HTTP handler.
+func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+	clientIP, _ := caddyhttp.GetVar(r.Context(), caddyhttp.ClientIPVarKey).(string)
+	m.logger.Info("dispatched magic packet",
+		zap.String("client_ip", clientIP),
+		zap.String("remote_ip", r.RemoteAddr),
+		zap.String("host", r.Host),
+		zap.String("uri", r.RequestURI),
+		zap.String("broadcast", m.BroadcastAddress),
+		zap.String("mac", m.MAC),
+	)
+
+	m.sendMutex.Lock()
+	_, err := m.broadcastSocket.Write(m.magicPacket)
+	m.sendMutex.Unlock()
+	if err != nil {
+		return err
 	}
+
 	return next.ServeHTTP(w, r)
 }
 
@@ -100,7 +90,7 @@ func (m *Middleware) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 
 		switch len(args) {
 		case 1:
-			m.MAC, m.BroadcastAddress = args[0], "255.255.255.255:9"
+			m.MAC = args[0]
 		case 2:
 			m.MAC, m.BroadcastAddress = args[0], args[1]
 		default:
@@ -112,12 +102,15 @@ func (m *Middleware) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 
 // Cleanup closes the prepared broadcast socket.
 func (m *Middleware) Cleanup() error {
+	if m.broadcastSocket == nil {
+		return nil
+	}
 	return m.broadcastSocket.Close()
 }
 
 // parseCaddyfile unmarshals a caddyfile helper to a Middleware.
 func parseCaddyfile(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
-	var m Middleware
+	m := new(Middleware)
 	err := m.UnmarshalCaddyfile(h.Dispenser)
 	return m, err
 }
