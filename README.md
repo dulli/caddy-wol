@@ -25,8 +25,6 @@ As with any such directive, you have to tell Caddy where to put in the execution
 order wake_on_lan before respond
 ```
 
-Internally, the magic packets are throttled to be sent at most once every 10 minutes per remote host, even if more frequent requests arrive at the server, as sending the packet once is of course enough to wake up the remote host.
-
 ## Example Configuration
 
 One possible example use case is to reverse proxy requests to e.g. a NAS (using the IP `192.168.0.100` and MAC address `00:11:22:33:44:55`) on which a media server like `Jellyfin` is running (at port `:8096`). If the NAS is shut down when not in use to save energy, we want it to automatically boot up again, when somebody needs it again.
